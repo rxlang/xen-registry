@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+*.env
+*.env.*
+dist/
+
+# 本地工具 / 会话产物
+.codebuddy/
+.agents/
+skills-lock.json
+*.log
+.DS_Store
