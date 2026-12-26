@@ -41,6 +41,7 @@ export interface TokenRow {
   owner_login: string
   provider: string
   token_hash: string
+  token_prefix?: string | null
   description: string | null
   created_at: string
   revoked: number

@@ -18,7 +18,7 @@ const CORS_ALLOW = [
 ]
 app.use('*', cors({
   origin: (origin) => (CORS_ALLOW.includes(origin) ? origin : CORS_ALLOW[0]),
-  allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
   allowHeaders: ['Content-Type', 'Authorization'],
   credentials: true,
 }))
@@ -438,12 +438,23 @@ app.post('/v1/auth/logout', async c => {
 app.get('/v1/tokens', async c => {
   const claims = await requireSession(c)
   if (!claims) return err(c, 401, 'unauthorized', '未登录')
-  const rows = await c.env.DB.prepare(
-    'SELECT id, scope, owner_login, provider, token_hash, description, created_at, revoked FROM tokens WHERE owner_login=? AND provider=? ORDER BY id DESC'
-  ).bind(claims.login, claims.provider).all<TokenRow>()
-  return c.json(rows.results.map(r => ({
-    id: r.id, scope: r.scope, prefix: r.token_hash.slice(0, 8),
-    description: r.description, created_at: r.created_at, revoked: !!r.revoked,
+  // 已撤销（revoked != 0）的 token 不再返回，避免 Dashboard 里越积越多
+  const sqlBase = 'SELECT id, scope, owner_login, provider, token_hash, description, created_at, revoked'
+  const where = ' WHERE owner_login=? AND provider=? AND revoked=0 ORDER BY id DESC'
+  let rows: { results: TokenRow[] }
+  try {
+    rows = await c.env.DB.prepare(sqlBase + ', token_prefix FROM tokens' + where)
+      .bind(claims.login, claims.provider).all<TokenRow>()
+  } catch {
+    // 兼容尚未执行 token_prefix 列迁移的环境
+    rows = await c.env.DB.prepare(sqlBase + ' FROM tokens' + where)
+      .bind(claims.login, claims.provider).all<TokenRow>()
+  }
+  return c.json(rows.results.filter(r => !r.revoked).map(r => ({
+    id: r.id, scope: r.scope, provider: r.provider,
+    prefix: r.token_prefix || r.token_hash.slice(0, 8),
+    description: (r.description ?? '').trim(),
+    created_at: r.created_at, revoked: false,
   })))
 })
 
@@ -455,12 +466,36 @@ app.post('/v1/tokens', async c => {
   const scope = String(b.scope || '').trim()
   if (!IDENT.test(scope)) return err(c, 400, 'invalid_identifier', 'scope 非法')
   if (!canManage(claims, scope)) return err(c, 403, 'scope_forbidden', '无权管理该 scope')
+  const description = typeof b.description === 'string' ? b.description.trim().slice(0, 120) : ''
   const raw = `xr_${crypto.randomUUID().replace(/-/g, '')}`
   const hash = await sha256(raw)
-  await c.env.DB.prepare(
-    'INSERT INTO tokens (scope,owner_login,provider,token_hash,description,created_at,revoked) VALUES (?,?,?,?,?,?,0)'
-  ).bind(scope, claims.login, claims.provider, hash, b.description ?? null, nowIso()).run()
-  return c.json({ token: raw, prefix: raw.slice(0, 8), scope }, 201)
+  const prefix = raw.slice(0, 11) // xr_ + 前 8 位 hex，仅用于辨认，不是 hash 片段
+  const createdAt = nowIso()
+  try {
+    await c.env.DB.prepare(
+      'INSERT INTO tokens (scope,owner_login,provider,token_hash,token_prefix,description,created_at,revoked) VALUES (?,?,?,?,?,?,?,0)'
+    ).bind(scope, claims.login, claims.provider, hash, prefix, description || null, createdAt).run()
+  } catch {
+    await c.env.DB.prepare(
+      'INSERT INTO tokens (scope,owner_login,provider,token_hash,description,created_at,revoked) VALUES (?,?,?,?,?,?,0)'
+    ).bind(scope, claims.login, claims.provider, hash, description || null, createdAt).run()
+  }
+  return c.json({ token: raw, prefix, scope, description, created_at: createdAt }, 201)
+})
+
+app.patch('/v1/tokens/:id', async c => {
+  const claims = await requireSession(c)
+  if (!claims) return err(c, 401, 'unauthorized', '未登录')
+  const id = parseInt(c.req.param('id'), 10)
+  if (!Number.isInteger(id)) return err(c, 400, 'invalid_id', 'token id 非法')
+  let b: any
+  try { b = await c.req.json() } catch { return err(c, 422, 'invalid_body', '请求体非法') }
+  const description = typeof b.description === 'string' ? b.description.trim().slice(0, 120) : ''
+  const row = await c.env.DB.prepare('SELECT owner_login, provider, revoked FROM tokens WHERE id=?').bind(id).first<TokenRow>()
+  if (!row) return err(c, 404, 'not_found', 'token 不存在')
+  if (row.owner_login !== claims.login || row.provider !== claims.provider) return err(c, 403, 'scope_forbidden', '无权操作该 token')
+  await c.env.DB.prepare('UPDATE tokens SET description=? WHERE id=?').bind(description || null, id).run()
+  return c.json({ ok: true, description })
 })
 
 app.delete('/v1/tokens/:id', async c => {
@@ -470,6 +505,7 @@ app.delete('/v1/tokens/:id', async c => {
   const row = await c.env.DB.prepare('SELECT owner_login, provider FROM tokens WHERE id=?').bind(id).first<TokenRow>()
   if (!row) return err(c, 404, 'not_found', 'token 不存在')
   if (row.owner_login !== claims.login || row.provider !== claims.provider) return err(c, 403, 'scope_forbidden', '无权操作该 token')
+  // 撤销同时从默认列表永久隐藏；如希望物理清理已撤销行，也可直接 DELETE（保留 revoked=1 作审计）
   await c.env.DB.prepare('UPDATE tokens SET revoked=1 WHERE id=?').bind(id).run()
   return c.json({ ok: true })
 })

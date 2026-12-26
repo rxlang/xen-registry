@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS tokens (
   owner_login TEXT NOT NULL,
   provider    TEXT NOT NULL,
   token_hash  TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL DEFAULT '',  -- 真实 token 前缀（如 xr_ab12cd34），仅展示用
   description TEXT,
   created_at  TEXT NOT NULL,
   revoked     INTEGER NOT NULL DEFAULT 0
