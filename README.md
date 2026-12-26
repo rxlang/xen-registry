@@ -23,6 +23,8 @@
 | `GET /v1/meta` | 协议版本、能力位、包/版本计数 |
 | `GET /v1/search?q=&category=&limit=&offset=` | 搜索，支持分类过滤与分页 |
 | `GET /v1/categories` | 全部分类及包数 |
+| `GET /v1/svgs?q=&set=`（别名 `/v1/icons`） | 可选包图标名列表（来自前端 `boxicons` 依赖） |
+| `PATCH /v1/pkgs/:scope/:name` | 设置/清空包图标 `svg` 名（会话 cookie 或匹配 scope 的 XR_TOKEN） |
 | `GET /v1/pkgs/:scope/:name` | 包元信息与版本列表 |
 | `GET /v1/pkgs/:scope/:name/history` | 版本历史 |
 | `GET /v1/pkgs/:scope/:name/:ver` | 版本详情（含 sha256 / source_hash / urls / deps） |
@@ -30,6 +32,7 @@
 | `DELETE /v1/pkgs/:scope/:name` | 删包（24h tombstone 冷却） |
 | `GET /v1/auth/login` · `/v1/auth/callback` | OAuth 登录（Web UI） |
 | `/v1/tokens/*` | token 创建 / 列表 / 撤销（按 scope 授权） |
+| `PATCH /v1/tokens/:id` | 修改 token 备注 |
 
 公开读接口带 `ETag` + `Cache-Control`（支持 304）；D1 计数实现 60s 滑动窗口限流（读 180/min、publish 20/min），超限返回 `429` + `Retry-After`。
 

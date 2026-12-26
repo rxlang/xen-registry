@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import type { Context } from 'hono'
 import { cors } from 'hono/cors'
 import type { Env, PackageRow, VersionRow, TokenRow, TombstoneRow, UrlEntry, JwtClaims } from './types'
+import { SVG_ICON_NAMES, SVG_ICON_SET, SVG_SOURCE, svgSetOf } from './icons'
 import {
   session, issueOrRotate, clearSession, setState, readState, clearState,
   isProvider, oauthWithEnv, exchangeCode, fetchProfile, computeScopes,
@@ -147,7 +148,7 @@ app.get('/v1/meta', async c => {
     server: c.env.SERVER_VERSION || 'xen-registry/1.0.0',
     package_count: (await c.env.DB.prepare('SELECT COUNT(*) AS n FROM packages').first<{ n: number }>())?.n ?? 0,
     version_count: (await c.env.DB.prepare('SELECT COUNT(*) AS n FROM versions').first<{ n: number }>())?.n ?? 0,
-    capabilities: { source_hash: true, categories: true, readme: true, history: true, cache_ttl: CACHE_TTL },
+    capabilities: { source_hash: true, categories: true, readme: true, history: true, svg: true, cache_ttl: CACHE_TTL },
   }))
 })
 
@@ -173,11 +174,21 @@ app.get('/v1/search', async c => {
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''
   return cachedJson(c, async () => {
     const total = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM packages ${where}`).bind(...binds).first<{ n: number }>())?.n ?? 0
-    const rows = await c.env.DB.prepare(
-      `SELECT scope, name, description, tags_json, categories_json FROM packages ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`
-    ).bind(...binds, limit, offset).all<Pick<PackageRow, 'scope' | 'name' | 'description' | 'tags_json' | 'categories_json'>>()
+    const selectCols = 'scope, name, description, tags_json, categories_json, svg'
+    let rows: { results: Pick<PackageRow, 'scope' | 'name' | 'description' | 'tags_json' | 'categories_json' | 'svg'>[] }
+    try {
+      rows = await c.env.DB.prepare(
+        `SELECT ${selectCols} FROM packages ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+      ).bind(...binds, limit, offset).all<Pick<PackageRow, 'scope' | 'name' | 'description' | 'tags_json' | 'categories_json' | 'svg'>>()
+    } catch {
+      const fallback = await c.env.DB.prepare(
+        `SELECT scope, name, description, tags_json, categories_json FROM packages ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+      ).bind(...binds, limit, offset).all<Pick<PackageRow, 'scope' | 'name' | 'description' | 'tags_json' | 'categories_json'>>()
+      rows = { results: fallback.results.map(r => ({ ...r, svg: '' })) }
+    }
     const items = await Promise.all(rows.results.map(async r => ({
       scope: r.scope, name: r.name, description: r.description,
+      svg: r.svg || '',
       tags: parseJson<string[]>(r.tags_json, []),
       categories: parseJson<string[]>(r.categories_json, []),
       latest: (await c.env.DB.prepare('SELECT version FROM versions WHERE scope=? AND name=? ORDER BY published_at DESC LIMIT 1').bind(r.scope, r.name).first<{ version: string }>())?.version ?? '',
@@ -211,6 +222,7 @@ app.get('/v1/pkgs/:scope/:name', async c => {
     const vs = await c.env.DB.prepare('SELECT version FROM versions WHERE scope=? AND name=? ORDER BY published_at ASC').bind(scope, name).all<{ version: string }>()
     return {
       scope: p.scope, name: p.name, description: p.description,
+      svg: p.svg || '',
       tags: parseJson<string[]>(p.tags_json, []),
       categories: parseJson<string[]>(p.categories_json, []),
       readme: p.readme || '', license: p.license, repository: p.repository,
@@ -255,6 +267,60 @@ app.get('/v1/pkgs/:scope/:name/:ver', async c => {
     }
   }, '版本不存在')
 })
+
+// 可选包图标清单（来源：前端 boxicons npm 包 svg/ 目录，构建期生成静态列表）
+const SVG_Q_ALIAS: Record<string, string[]> = {
+  'cpu': ['chip', 'microchip'],
+  '芯片': ['chip'],
+  '锁': ['lock'],
+  '加密': ['shield', 'lock'],
+  '安全': ['shield'],
+  '网络': ['network', 'globe', 'wifi'],
+  '终端': ['terminal'],
+  '代码': ['code'],
+  '包': ['package', 'cube', 'box'],
+  '盒子': ['box', 'cube', 'package'],
+  '云': ['cloud'],
+  '闪电': ['bolt'],
+  '传输': ['transfer'],
+  '地球': ['globe'],
+  '书': ['book'],
+  '文件': ['file', 'folder'],
+}
+function matchSvgQuery(name: string, q: string): boolean {
+  if (!q) return true
+  const query = q.toLowerCase().replace(/\.svg$/, '').replace(/^bx(?:s|l)?-?/, '')
+  if (name.toLowerCase().includes(q.toLowerCase())) return true
+  const bare = name.replace(/^bx[s|l]?-/, '')
+  if (query && bare.includes(query)) return true
+  const terms = SVG_Q_ALIAS[q] || SVG_Q_ALIAS[query] || []
+  return terms.some(t => bare.includes(t))
+}
+function normalizeSvgInput(v: unknown): string | null {
+  if (typeof v !== 'string') return null
+  let s = v.trim()
+  if (s === '') return ''
+  s = s.replace(/\.svg$/i, '')
+  // 兼容传入 'bx bx-package' 这种 class 写法
+  const m = s.match(/(?:^|\s)(bx(?:s|l)?-[a-z0-9-]+)(?:\s|$)/)
+  if (m) s = m[1]
+  return SVG_ICON_SET.has(s) ? s : null
+}
+const handleSvgList = async (c: Context<{ Bindings: Env }>) => {
+  const rl_read = await rateLimit(c, 'read', RATE_READ)
+  if (rl_read) return rl_read
+  const q = (c.req.query('q') || '').trim()
+  const set = (c.req.query('set') || '').trim()
+  const validSet = set === 'logos' || set === 'regular' || set === 'solid'
+  return cachedJson(c, async () => {
+    const items = SVG_ICON_NAMES.filter(n =>
+      (!validSet || svgSetOf(n) === set) && matchSvgQuery(n, q)
+    )
+    return { source: SVG_SOURCE, total: items.length, items }
+  })
+}
+app.get('/v1/svgs', handleSvgList)
+app.get('/v1/icons', handleSvgList)
 
 // ============================================================
 // 发布
@@ -329,19 +395,21 @@ app.post('/v1/publish', async c => {
     }
   }
 
-  // 6. 写 packages（不存在则建，存在则更新非二进制字段）
+  // 6. 写 packages（不存在则建，存在则更新非二进制字段；图标未显式传时保留原设置）
   const ts = nowIso()
+  const publishSvg = normalizeSvgInput(b.svg) || ''
   await c.env.DB.prepare(`
-    INSERT INTO packages (scope,name,description,tags_json,categories_json,readme,license,repository,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?)
+    INSERT INTO packages (scope,name,description,tags_json,categories_json,readme,license,repository,svg,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(scope,name) DO UPDATE SET
       description=excluded.description, tags_json=excluded.tags_json,
       categories_json=excluded.categories_json, readme=excluded.readme,
-      license=excluded.license, repository=excluded.repository, updated_at=excluded.updated_at
+      license=excluded.license, repository=excluded.repository, updated_at=excluded.updated_at,
+      svg=CASE WHEN excluded.svg <> '' THEN excluded.svg ELSE packages.svg END
   `).bind(
     scope, name, String(b.description ?? ''), JSON.stringify(Array.isArray(b.tags) ? b.tags : []),
     JSON.stringify(categories), readme,
-    b.license ?? null, b.repository ?? null, ts, ts,
+    b.license ?? null, b.repository ?? null, publishSvg, ts, ts,
   ).run()
 
   if (mode === 'force') {
@@ -518,11 +586,20 @@ app.get('/v1/me/pkgs', async c => {
   if (!claims) return err(c, 401, 'unauthorized', '未登录')
   if (!claims.scopes.length) return c.json({ items: [] })
   const placeholders = claims.scopes.map(() => '?').join(',')
-  const rows = await c.env.DB.prepare(
-    `SELECT scope, name, description, updated_at FROM packages WHERE scope IN (${placeholders}) ORDER BY updated_at DESC`
-  ).bind(...claims.scopes).all<Pick<PackageRow, 'scope' | 'name' | 'description' | 'updated_at'>>()
+  let rows: { results: Pick<PackageRow, 'scope' | 'name' | 'description' | 'updated_at' | 'svg'>[] }
+  try {
+    rows = await c.env.DB.prepare(
+      `SELECT scope, name, description, svg, updated_at FROM packages WHERE scope IN (${placeholders}) ORDER BY updated_at DESC`
+    ).bind(...claims.scopes).all<Pick<PackageRow, 'scope' | 'name' | 'description' | 'updated_at' | 'svg'>>()
+  } catch {
+    const fallback = await c.env.DB.prepare(
+      `SELECT scope, name, description, updated_at FROM packages WHERE scope IN (${placeholders}) ORDER BY updated_at DESC`
+    ).bind(...claims.scopes).all<Pick<PackageRow, 'scope' | 'name' | 'description' | 'updated_at'>>()
+    rows = { results: fallback.results.map(r => ({ ...r, svg: '' })) }
+  }
   const items = await Promise.all(rows.results.map(async p => ({
     ...p,
+    svg: p.svg || '',
     versions: (await c.env.DB.prepare('SELECT COUNT(*) AS n FROM versions WHERE scope=? AND name=?').bind(p.scope, p.name).first<{ n: number }>())?.n ?? 0,
   })))
   return c.json({ items })
@@ -534,6 +611,26 @@ async function authorizeManage(c: Context<{ Bindings: Env }>, scope: string): Pr
   const auth = await authToken(c)
   return !!auth && auth.row.scope === scope
 }
+
+// 设置/清空包图标（svg 名必须来自 /v1/svgs；空字符串恢复默认字母块）
+app.patch('/v1/pkgs/:scope/:name', async c => {
+  const { scope, name } = c.req.param()
+  if (!IDENT.test(scope) || !IDENT.test(name)) return err(c, 400, 'invalid_identifier', 'scope/name 非法')
+  const claims = await session(c)
+  const tokenAuth = claims ? null : await authToken(c)
+  if (!claims && !tokenAuth) return err(c, 401, 'unauthorized', '需要登录或携带该 scope 的 token')
+  const allowed = claims ? canManage(claims, scope) : tokenAuth!.row.scope === scope
+  if (!allowed) return err(c, 403, 'scope_forbidden', '无权管理该 scope')
+  let b: any
+  try { b = await c.req.json() } catch { return err(c, 422, 'invalid_body', '请求体不是合法 JSON') }
+  const svg = normalizeSvgInput(b.svg)
+  if (svg === null) return err(c, 400, 'invalid_svg', '未知 svg 图标名，请从 GET /v1/svgs 返回的列表里挑')
+  const p = await c.env.DB.prepare('SELECT name FROM packages WHERE scope=? AND name=?').bind(scope, name).first()
+  if (!p) return err(c, 404, 'not_found', '包不存在')
+  // 不动 updated_at，避免单纯换图标把包顶到搜索最前
+  await c.env.DB.prepare('UPDATE packages SET svg=? WHERE scope=? AND name=?').bind(svg, scope, name).run()
+  return c.json({ ok: true, scope, name, svg })
+})
 
 app.delete('/v1/pkgs/:scope/:name/:ver', async c => {
   const { scope, name, ver } = c.req.param()

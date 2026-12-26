@@ -19,6 +19,7 @@ export interface PackageRow {
   readme: string
   license: string | null
   repository: string | null
+  svg?: string
   created_at: string
   updated_at: string
 }

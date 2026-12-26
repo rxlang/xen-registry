@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS packages (
   readme      TEXT NOT NULL DEFAULT '',        -- publish.README.md 渲染文本
   license     TEXT,
   repository  TEXT,
+  svg         TEXT NOT NULL DEFAULT '',      -- 包图标名（boxicons 名称，如 bx-package / bxl-github；空则显示字母块）
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL,
   PRIMARY KEY (scope, name)
